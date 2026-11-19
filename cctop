@@ -947,8 +947,9 @@ def act_filter(s, me):
         f.write(render(rows) + "\n")
     message = ("Showing only sessions in Warp tabs" if warp_only()
                else "Showing all sessions, including remote, desktop and background")
-    return "reload-sync(cat %s)+change-list-label(%s)+%s" % (
-        shlex.quote(listing_path()), list_label(rows), status(message))
+    # Label and footer go before the reload: fzf drops change-* actions chained after reload-sync.
+    return "change-list-label(%s)+change-footer(%s)+reload-sync(cat %s)" % (
+        list_label(rows), footer(message + RESET), shlex.quote(listing_path()))
 
 
 def act_new(s, me):
@@ -1133,6 +1134,7 @@ def cmd_ui(_):
     os.environ["CCTOP_UI"] = str(os.getpid())
     os.environ["CCTOP_HOME"] = os.getcwd()  # default folder for ^n
     stop = threading.Event()
+    wake = threading.Event()  # ^r: refresh now rather than at the next tick
 
     listing = listing_path()
     # Per-view files from views that were killed rather than quit.
@@ -1142,22 +1144,32 @@ def cmd_ui(_):
             os.unlink(path)
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGUSR1, lambda *_: wake.set())
 
     def ticker():
         # Collect off fzf's thread and only reload when the rendered list changed; the reload itself
         # is then just a `cat`, so fzf is never left waiting on a slow command while you type.
         last_pr, last_text = 0, initial_text
-        while not stop.wait(REFRESH_SECONDS):
+        # Leave ^r's signal to the main thread: only there does it interrupt the wait on fzf so the
+        # handler runs at once (and threads started from here inherit the mask).
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+        while True:
+            wake.wait(REFRESH_SECONDS)
+            if stop.is_set():
+                return
+            forced = wake.is_set()
+            wake.clear()
             try:
                 rows = collect()
                 track_ended(rows)
                 save_json(snapshot_path(), {"at": time.time(), "rows": rows})
                 text = render(rows)
-                if text != last_text:
+                if text != last_text or forced:
                     with open(listing, "w") as f:
                         f.write(text + "\n")
-                    post(sock, "reload-sync(cat %s)+refresh-preview+change-list-label:%s"
-                         % (shlex.quote(listing), list_label(rows)))
+                    # The label goes first: fzf drops change-* actions chained after reload-sync.
+                    post(sock, "change-list-label(%s)+reload-sync(cat %s)+refresh-preview"
+                         % (list_label(rows), shlex.quote(listing)))
                     last_text = text
                 if time.time() - last_pr > PR_REFRESH_SECONDS:
                     last_pr = time.time()
@@ -1194,7 +1206,8 @@ def cmd_ui(_):
             "--bind=ctrl-e:execute-silent(%s code {1})" % me,
             "--bind=ctrl-d:transform(%s act diff {1})" % me,
             "--bind=ctrl-x:transform(%s act close {1})" % me,
-            "--bind=ctrl-r:reload-sync(%s list)+refresh-preview" % me,
+            # The ticker does the refresh, so the label is updated too and fzf never waits on it.
+            "--bind=ctrl-r:execute-silent(kill -USR1 %d)" % os.getpid(),
             "--bind=ctrl-t:transform(%s act filter {1})" % me,
             "--bind=ctrl-n:transform(%s act new {1})" % me,
             "--bind=ctrl-p:ignore",  # fzf's default "up"; its pair ^n now starts a session
@@ -1213,6 +1226,7 @@ def cmd_ui(_):
         pass
     finally:
         stop.set()
+        wake.set()
         for path in (sock, snapshot_path(), listing):
             if os.path.exists(path):
                 os.unlink(path)
