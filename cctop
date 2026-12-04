@@ -158,10 +158,10 @@ def transcript_meta(session_id, cache):
 # gone. Covers ^x, /exit, closed tabs and Warp restarts alike. Claude doesn't record when a session
 # ended, so the view also tracks which Warp sessions are live (LIVE) and logs the ones that vanish
 # (ENDED), grouped by the tick they vanished in; a group of several is a Warp quit or restart.
-CLOSED_DAYS = float(os.environ.get("CCTOP_CLOSED_DAYS") or 7)  # how far back recently closed goes
+CLOSED_DAYS = float(os.environ.get("CCTOP_CLOSED_DAYS") or 30)  # how far back recently closed goes
 CLOSED_SECONDS = CLOSED_DAYS * 86400
 CLOSED_GROUPS_MAX = 3  # reopen-all groups shown; older groups' sessions list individually
-CLOSED_MAX = 8
+CLOSED_MAX = int(os.environ.get("CCTOP_CLOSED_MAX") or 20)  # newest sessions shown, besides groups
 CLOSED_MIN_PROMPTS = 2
 DISMISSED = os.path.join(CACHE_DIR, "dismissed.json")
 LIVE = os.path.join(CACHE_DIR, "live.json")
