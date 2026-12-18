@@ -17,6 +17,8 @@ A live dashboard of your running [Claude Code](https://claude.com/claude-code) s
 - **Recently closed:** the 20 most recent sessions that ended in the last 30 days (set `CCTOP_CLOSED_MAX` and
   `CCTOP_CLOSED_DAYS` to change them), however they ended, each reopenable in a new tab. Sessions that closed
   together (a Warp restart, say) are grouped so you can reopen them all at once, in their original tab order.
+- **History:** `^s` swaps the list for every past session in any folder or worktree, best match first. Search by
+  title, folder, branch, PR or your last prompt, and reopen one with `enter`.
 - **New session** in a new tab with `^n`, diff with `^d`, open in VS Code with `^e`, open the PR with `^o`.
   `^t` switches between all sessions and only those in Warp tabs. `?` shows every key.
 
@@ -60,8 +62,8 @@ Warp's local state database.
 `WARP_FOCUS_URL` and Warp's database are internal details, so a Claude Code or Warp update can break parts of
 `cctop`. Issues are welcome.
 
-`cctop` keeps its own state in `~/.cache/cctop/`: cached transcript details, PR states, and which sessions it
-has seen end, for the recently closed list. Recently closed only knows about sessions that ended while `cctop`
+`cctop` keeps its own state in `~/.cache/cctop/`: cached transcript details (for history too), PR states, and
+which sessions it has seen end, for the recently closed list. Recently closed only knows about sessions that ended while `cctop`
 was running or since it last ran.
 
 ## License

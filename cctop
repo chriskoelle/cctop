@@ -307,6 +307,53 @@ def track_ended(rows):
                                               for sid, r in live.items()}})
 
 
+# Every past terminal session, across all projects and worktrees, for history mode (^s). The ticker
+# re-indexes in a background thread (only changed transcripts are re-read), so ^s just reads the cache.
+HISTORY_CACHE = os.path.join(CACHE_DIR, "history.json")
+HISTORY_REFRESH_SECONDS = 60
+
+
+def index_history():
+    if DEMO:
+        return
+    old = load_json(HISTORY_CACHE, {})
+    cache, changed = {}, False
+    for path in glob.glob(os.path.join(PROJECTS_DIR, "*", "*.jsonl")):
+        try:
+            st = os.stat(path)
+            hit = old.get(path)
+            if not (hit and hit["mtime"] == st.st_mtime and hit["size"] == st.st_size):
+                meta = parse_tail(path)
+                # Keep the cache small: the preview shows only the start of the last reply.
+                meta["lastReply"] = (meta.get("lastReply") or "")[:4000]
+                hit, changed = {"mtime": st.st_mtime, "size": st.st_size, "meta": meta}, True
+        except OSError:
+            continue  # removed mid-scan
+        cache[path] = hit
+    if changed or len(cache) != len(old):
+        save_json(HISTORY_CACHE, cache)
+
+
+def history_rows(live_ids):
+    """Past terminal sessions with a prompt, newest first; running ones are left to the main list."""
+    if DEMO:
+        return [dict(r, key="h:" + r["sessionId"], history=True, tree=None)
+                for r in demo_rows() if r.get("kind") == "closed"]
+    rows = []
+    for path, hit in load_json(HISTORY_CACHE, {}).items():
+        meta, sid = hit["meta"], os.path.basename(path)[:-len(".jsonl")]
+        if sid in live_ids or meta.get("entrypoint") != "cli":
+            continue
+        prompt = (meta.get("lastPrompt") or "").strip()
+        if not (prompt or meta.get("customTitle") or meta.get("aiTitle")):
+            continue
+        rows.append(dict(meta, key="h:" + sid, kind="closed", history=True, sessionId=sid,
+                         transcript=path, cwd=meta.get("lastCwd") or HOME, statusSince=hit["mtime"],
+                         title=prompt.splitlines()[0] if prompt else None))
+    rows.sort(key=lambda r: -r["statusSince"])
+    return rows
+
+
 # ---------------------------------------------------------------- demo mode
 # CCTOP_DEMO=1 shows made-up sessions (for screenshots); nothing is read from or written to
 # Claude Code's files, and key actions are turned off.
@@ -587,6 +634,30 @@ def render(rows):
     return "\n".join(out)
 
 
+HISTORY_COLUMNS = "  %-10s %4s  %-42s %-15s %-34s %s"
+
+
+def render_history(rows):
+    """Like render, plus the branch and last prompt, so a search matches those too (fzf only
+    searches what it shows; text past the edge of the list is still searched)."""
+    prs = pr_cache()
+    now = time.time()
+    out = ["key\t-\t" + DIM + HISTORY_COLUMNS % ("STATE", "AGE", "SESSION", "PR", "WHERE", "BRANCH · LAST PROMPT")
+           + RESET]
+    for s in rows:
+        icon, color, _ = STATES["closed"]
+        pr_text, pr_color = pr_label(s, prs)
+        prompt = " ".join((s.get("lastPrompt") or "").split())[:300]
+        line = "%s%s %s%s %4s  %s%s%s %s%s%s %s%s %s%s" % (
+            color, icon, fit("ended", 10), RESET, age(now - s["statusSince"]),
+            DIM, fit(title(s), 42), RESET,
+            pr_color, fit(pr_text, 15), RESET,
+            DIM, fit(where(s), 34), " · ".join(x for x in (s.get("branch"), prompt) if x), RESET,
+        )
+        out.append("%s\t%s\t%s" % (s["key"], "closed", line))
+    return "\n".join(out)
+
+
 def git(cwd, *args):
     r = subprocess.run(["git", "-C", cwd] + list(args), capture_output=True, text=True)
     return r.stdout.strip() if r.returncode == 0 else None
@@ -677,11 +748,29 @@ def snapshot_rows():
     return collect()
 
 
+def mode_path():
+    return os.path.join(CACHE_DIR, "mode-%s.txt" % os.environ.get("CCTOP_UI", "cli"))
+
+
+def history_mode():
+    try:
+        with open(mode_path()) as f:
+            return f.read().strip() == "history"
+    except OSError:
+        return False
+
+
+def lookup(key):
+    """The row for a key: a history row ("h:<session id>") or one from the latest snapshot."""
+    rows = history_rows(set()) if key.startswith("h:") else snapshot_rows()
+    return next((s for s in rows if s["key"] == key), None)
+
+
 def find(key):
-    for s in snapshot_rows():
-        if s["key"] == key:
-            return s
-    sys.exit("cctop: no session %s (it may have exited)" % key)
+    s = lookup(key)
+    if s is None:
+        sys.exit("cctop: no session %s (it may have exited)" % key)
+    return s
 
 
 # ---------------------------------------------------------------- commands
@@ -716,13 +805,14 @@ def cmd_preview(args):
     print()
     for label, value in (
         ("state", state(s) if state(s) == "working" or not since
+                  else "ended %s ago" % age(time.time() - since) if s.get("history")
                   else "%s %s ago" % (state(s), age(time.time() - since)) if state(s) == "closed"
                   else "%s · last active %s ago" % (state(s), age(time.time() - since))),
         ("app", None if s.get("kind") == "closed" else app(s) or "warp"),
         ("kind", s.get("kind")),
         ("where", s.get("cwd", "").replace(HOME, "~")),
         ("branch", s.get("branch")),
-        ("changes", s.get("changes") or git_summary(s.get("cwd") or HOME)),
+        ("changes", None if s.get("history") else s.get("changes") or git_summary(s.get("cwd") or HOME)),
         ("pr", "%s%s%s  %s" % (pr_label(s, prs)[1], pr_label(s, prs)[0], RESET, s["pr"]["url"]) if s.get("pr") else None),
         ("pid", s.get("pid")),
         ("session", s.get("sessionId")),
@@ -853,8 +943,9 @@ def post(sock_path, action):
 # Results go to a status line in the footer, above the key reference, until the next one.
 
 KEYS = (("enter", "jump/reopen"), ("^n", "new"), ("^o", "pr"), ("^e", "vs code"), ("^d", "diff"), ("^x", "close"),
-        ("?", "help"))
+        ("^s", "history"), ("?", "help"))
 PROMPT = "cctop> "
+HISTORY_PROMPT = "history> "
 
 
 def footer(status=""):
@@ -907,6 +998,10 @@ def act_jump(s, me):
             return status("Already reopening these sessions", YELLOW)
         background(me, "reopen-all", repr(s["batch"]))
         return status("Reopening %d sessions in new tabs" % len(s["members"]), GREEN)
+    running = next((r for r in snapshot_rows() if r.get("sessionId") == s.get("sessionId")
+                    and r.get("kind") not in SECTION_KINDS), None) if s.get("history") else None
+    if running:
+        return act_jump(running, me)
     if s.get("kind") == "closed":
         if not claim_reopen([s["sessionId"]]):
             return status("Already reopening “%s”" % title(s), YELLOW)
@@ -925,6 +1020,8 @@ def act_jump(s, me):
 
 
 def act_close(s, me):
+    if s.get("history"):
+        return status("History keeps every session; ^x only removes rows from recently closed", YELLOW)
     if s.get("kind") in ("closed", "batch"):
         save_json(DISMISSED, load_json(DISMISSED, []) + [s["key"] if s["kind"] == "batch" else s["sessionId"]])
         return status("Removed “%s” from the list (conversations are kept)" % title(s))
@@ -943,13 +1040,41 @@ def act_diff(s, me):
 def act_filter(s, me):
     save_json(PREFS, dict(load_json(PREFS, {}), warpOnly=not warp_only()))
     rows = snapshot_rows()
+    text, label, _ = view(rows)
     with open(listing_path(), "w") as f:
-        f.write(render(rows) + "\n")
+        f.write(text + "\n")
     message = ("Showing only sessions in Warp tabs" if warp_only()
                else "Showing all sessions, including remote, desktop and background")
     # Label and footer go before the reload: fzf drops change-* actions chained after reload-sync.
     return "change-list-label(%s)+change-footer(%s)+reload-sync(cat %s)" % (
-        list_label(rows), footer(message + RESET), shlex.quote(listing_path()))
+        label, footer(message + RESET), shlex.quote(listing_path()))
+
+
+def act_history(s, me):
+    """^s: swap the list between running sessions and every past one."""
+    on = not history_mode()
+    with open(mode_path(), "w") as f:
+        f.write("history" if on else "live")
+    rows = snapshot_rows()
+    text, label, message = view(rows)
+    with open(listing_path(), "w") as f:
+        f.write(text + "\n")
+    # Label and footer go before the reload: fzf drops change-* actions chained after reload-sync.
+    # History ranks matches by score (the view starts --no-sort, so each switch flips it back).
+    return "change-prompt(%s)+change-list-label(%s)+change-footer(%s)+toggle-sort+reload-sync(cat %s)+first" % (
+        HISTORY_PROMPT if on else PROMPT, label, footer(message + RESET), shlex.quote(listing_path()))
+
+
+def view(rows):
+    """What the list shows in the current mode: its text, border label and a status message."""
+    if not history_mode():
+        return render(rows), list_label(rows), (
+            "Showing running sessions" + (" in Warp tabs" if warp_only() else ""))
+    past = history_rows({r.get("sessionId") for r in rows if r.get("kind") not in SECTION_KINDS})
+    if not past and not os.path.exists(HISTORY_CACHE):
+        return render_history(past), " history · indexing… ", "Indexing past sessions…"
+    return (render_history(past), " history · %d past sessions " % len(past),
+            "Type to search past sessions by title, folder, branch or last prompt; enter reopens one · ^s goes back")
 
 
 def act_new(s, me):
@@ -958,7 +1083,8 @@ def act_new(s, me):
     return status("Starting a new session in %s" % cwd.replace(HOME, "~"), GREEN)
 
 
-ACTIONS = {"jump": act_jump, "close": act_close, "diff": act_diff, "filter": act_filter, "new": act_new}
+ACTIONS = {"jump": act_jump, "close": act_close, "diff": act_diff, "filter": act_filter, "new": act_new,
+           "history": act_history}
 
 
 TAB_CONFIGS = os.path.join(HOME, ".warp", "tab_configs")
@@ -1003,6 +1129,8 @@ HELP = """{b}Keys{r}
   ^x         close the session and its tab · on a closed row, remove it from the list
   ^r         refresh now
   ^t         toggle between all sessions and only those in Warp tabs
+  ^s         history: search every past session in any folder or worktree, best match
+             first; enter reopens one, ^s comes back
   ^l         redraw the screen
   ^c ^q      quit cctop
   ? or ^?    this help
@@ -1022,6 +1150,7 @@ HELP = """{b}Keys{r}
   ^w         delete a word (Option+Backspace doesn't reach cctop in Warp)
   ^u         clear the search (Cmd+Backspace doesn't either)
   esc        clear the search
+  'word      match fuzzily (letters in order, not side by side)
 
 {b}States{r}
   ⚠ needs you   blocked on a prompt
@@ -1070,21 +1199,18 @@ def cmd_reopen_all(args):
 
 def cmd_act(args):
     verb, key = args
-    if DEMO:
+    if DEMO and verb != "history":
         print(status("Demo mode: actions are turned off", YELLOW))
         return
-    if verb == "filter":
-        print(act_filter(None, os.path.realpath(sys.argv[0])))
+    if verb in ("filter", "history"):
+        print(ACTIONS[verb](None, os.path.realpath(sys.argv[0])))
         return
-    if key == "divider":
+    if key == "divider" or not key:
         if verb == "new":
             print(act_new(None, os.path.realpath(sys.argv[0])))
         return
-    for s in snapshot_rows():
-        if s["key"] == key:
-            print(ACTIONS[verb](s, os.path.realpath(sys.argv[0])))
-            return
-    print(status("that session has already exited", YELLOW))
+    s = lookup(key)
+    print(ACTIONS[verb](s, os.path.realpath(sys.argv[0])) if s else status("that session has already exited", YELLOW))
 
 
 def cmd_stop(args):
@@ -1149,7 +1275,7 @@ def cmd_ui(_):
     def ticker():
         # Collect off fzf's thread and only reload when the rendered list changed; the reload itself
         # is then just a `cat`, so fzf is never left waiting on a slow command while you type.
-        last_pr, last_text = 0, initial_text
+        last_pr, last_history, last_text = 0, 0, initial_text
         # Leave ^r's signal to the main thread: only there does it interrupt the wait on fzf so the
         # handler runs at once (and threads started from here inherit the mask).
         signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
@@ -1163,14 +1289,18 @@ def cmd_ui(_):
                 rows = collect()
                 track_ended(rows)
                 save_json(snapshot_path(), {"at": time.time(), "rows": rows})
-                text = render(rows)
+                text, label, _ = view(rows)
                 if text != last_text or forced:
                     with open(listing, "w") as f:
                         f.write(text + "\n")
                     # The label goes first: fzf drops change-* actions chained after reload-sync.
                     post(sock, "change-list-label(%s)+reload-sync(cat %s)+refresh-preview"
-                         % (list_label(rows), shlex.quote(listing)))
+                         % (label, shlex.quote(listing)))
                     last_text = text
+                if time.time() - last_history > HISTORY_REFRESH_SECONDS or (forced and history_mode()):
+                    last_history = time.time()
+                    if not any(t.name == "index-history" for t in threading.enumerate()):
+                        threading.Thread(target=index_history, name="index-history", daemon=True).start()
                 if time.time() - last_pr > PR_REFRESH_SECONDS:
                     last_pr = time.time()
                     threading.Thread(target=refresh_prs, args=(rows,), daemon=True).start()
@@ -1194,7 +1324,9 @@ def cmd_ui(_):
     try:
         subprocess.run([
             "fzf", "--color=bg+:#1f4060,pointer:#66d9ef", "--pointer=▌", "--ansi", "--delimiter=\t", "--with-nth=3..", "--id-nth=1", "--track",
-            "--no-sort", "--layout=reverse", "--no-multi", "--listen=" + sock,
+            "--no-sort", "--layout=reverse", "--no-multi",
+            # Whole words, and no sideways scrolling to a match: history lines run past the edge.
+            "--exact", "--no-hscroll", "--listen=" + sock,
             "--prompt=" + PROMPT, "--info=inline-right", "--input-border=rounded",
             "--list-border=rounded", "--list-label=" + list_label(rows), "--highlight-line",
             "--header-lines=1", "--header-lines-border=bottom",
@@ -1210,6 +1342,7 @@ def cmd_ui(_):
             "--bind=ctrl-r:execute-silent(kill -USR1 %d)" % os.getpid(),
             "--bind=ctrl-t:transform(%s act filter {1})" % me,
             "--bind=ctrl-n:transform(%s act new {1})" % me,
+            "--bind=ctrl-s:transform(%s act history {1})" % me,
             "--bind=ctrl-p:ignore",  # fzf's default "up"; its pair ^n now starts a session
             "--bind=ctrl-g:ignore",  # fzf's default quits; too easy to hit by accident
             "--bind=esc:clear-query",
@@ -1227,7 +1360,7 @@ def cmd_ui(_):
     finally:
         stop.set()
         wake.set()
-        for path in (sock, snapshot_path(), listing):
+        for path in (sock, snapshot_path(), listing, mode_path()):
             if os.path.exists(path):
                 os.unlink(path)
 
